@@ -77,8 +77,16 @@ public class PushService extends Service {
                 String result = runner.install(apk.getAbsolutePath());
                 String text = result == null ? "" : result.trim();
                 boolean ok = text.contains("Success");
-                RESULT.put(key, (ok ? "成功：" : "失败：") + text);
-                broadcast(key, ok, text);
+                if (ok) {
+                    RESULT.put(key, "成功");
+                    broadcast(key, true, "Success");
+                } else {
+                    // adb install output is multi-line noise; surface only the real reason
+                    String reason = pickInstallError(text);
+                    RESULT.put(key, "失败：" + reason);
+                    broadcast(key, false, reason);
+                    Log.w(TAG, "install failed: " + text);
+                }
             } catch (Throwable t) {
                 String msg = t.getMessage() == null ? t.toString() : t.getMessage();
                 RESULT.put(key, "失败：" + msg);
@@ -147,5 +155,26 @@ public class PushService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return null;
+    }
+
+    /** Pull the useful failure line out of adb install output. */
+    private static String pickInstallError(String text) {
+        if (text == null || text.isEmpty()) {
+            return "adb 无输出";
+        }
+        String[] lines = text.split("\n");
+        for (String line : lines) {
+            String l = line.trim();
+            if (l.contains("Failure")) {
+                return l;
+            }
+        }
+        for (String line : lines) {
+            String l = line.trim();
+            if (l.startsWith("adb:") || l.contains("error") || l.contains("Error")) {
+                return l;
+            }
+        }
+        return lines[lines.length - 1].trim();
     }
 }

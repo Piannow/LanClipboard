@@ -120,7 +120,7 @@ public final class AdbRunner {
 
     /** 安装 APK 到盒子。 */
     public String install(String localApkPath) throws Exception {
-        return runSerial("install", "-r", localApkPath);
+        return runSerial("install", "-r", "-d", localApkPath);
     }
 
     /** 不带 -s 的 adb 命令（connect/disconnect/start-server）。 */
