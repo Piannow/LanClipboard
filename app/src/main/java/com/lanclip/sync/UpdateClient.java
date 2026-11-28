@@ -26,7 +26,7 @@ import java.util.List;
 public final class UpdateClient {
 
     private static final String TAG = "LanClipUpdate";
-    private static final int THREADS = 4;
+    private static final int THREADS = 1;
 
     /** GitHub 在国内握手常很慢，给足时间，避免 8s 就失败。 */
     private static final int CONNECT_TIMEOUT_MS = 20000;
