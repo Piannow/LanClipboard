@@ -157,7 +157,7 @@ public final class UpdateClient {
         File out = new File(dir, fileName);
         File part = new File(dir, fileName + ".part");
 
-        long total = contentLength(apkUrl);
+        long total = fetchLength(apkUrl);
         if (total <= 0) {
             // 服务器不支持分段，退回单线程普通下载
             return simpleDownload(ctx, apkUrl, fileName, listener);
@@ -210,7 +210,7 @@ public final class UpdateClient {
                 long pos = segPos[idx];
                 try {
                     while (pos <= end) {
-                        HttpURLConnection conn = openWithMirrors(apkUrl, "bytes=" + pos + "-" + end, "GET");
+                        HttpURLConnection conn = openFollowing(apkUrl, "GET", "bytes=" + pos + "-" + end);
                         int code = conn.getResponseCode();
                         if (code != 206 && code != 200) {
                             throw new IOException("下载失败 HTTP " + code);
@@ -364,102 +364,87 @@ public final class UpdateClient {
         }
         return list;
     }
-
     /**
-     * Try candidates in order, return the first connection answering 200/206.
+     * 打开连接，手动跟随重定向。
+     *
+     * 为什么不用 setInstanceFollowRedirects(true)：Android 的 HttpURLConnection
+     * 对跨主机重定向（github.com -> release-assets.githubusercontent.com）不可靠，
+     * 且在部分实现上无法识别 302 后的新 Location，最终会拿到 302 本身的
+     * `Content-Length: 0` 空响应体。这正是"下载成功但 APK 签名校验失败"的根因。
      */
-    private static HttpURLConnection openWithMirrors(String apkUrl, String rangeHeader, String method) throws IOException {
+    private static HttpURLConnection openFollowing(String startUrl, String method,
+                                                    String rangeHeader) throws IOException {
         IOException last = null;
-        for (String candidate : downloadCandidates(apkUrl)) {
+        for (int attempt = 0; attempt < OPEN_RETRIES; attempt++) {
             try {
-                HttpURLConnection conn = (HttpURLConnection) new URL(candidate).openConnection();
-                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-                conn.setReadTimeout(READ_TIMEOUT_MS);
-                conn.setRequestMethod(method == null ? "GET" : method);
-                conn.setInstanceFollowRedirects(true);
-                conn.setRequestProperty("User-Agent", "LanClipboard-Updater");
-                conn.setRequestProperty("Accept", "*/*");
-                if (rangeHeader != null) {
-                    conn.setRequestProperty("Range", rangeHeader);
+                String current = startUrl;
+                for (int hop = 0; hop < 8; hop++) {
+                    HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
+                    conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                    conn.setReadTimeout(READ_TIMEOUT_MS);
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setRequestMethod(method);
+                    conn.setRequestProperty("User-Agent", "LanClipboard-Updater");
+                    conn.setRequestProperty("Accept", "*/*");
+                    if (rangeHeader != null) {
+                        conn.setRequestProperty("Range", rangeHeader);
+                    }
+                    int code = conn.getResponseCode();
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        if (loc == null || loc.isEmpty()) {
+                            throw new IOException("redirect without Location @ " + current);
+                        }
+                        if (!loc.startsWith("http")) {
+                            loc = new URL(new URL(current), loc).toString();
+                        }
+                        current = loc;
+                        continue;
+                    }
+                    if (code == 200 || code == 206) {
+                        Log.i(TAG, "reachable: " + current + " -> " + code);
+                        return conn;
+                    }
+                    conn.disconnect();
+                    throw new IOException("HTTP " + code + " @ " + current);
                 }
-                int code = conn.getResponseCode();
-                if (code == 200 || code == 206) {
-                    Log.i(TAG, "reachable: " + candidate + " -> " + code);
-                    return conn;
-                }
-                conn.disconnect();
-                last = new IOException("HTTP " + code + " @ " + candidate);
+                throw new IOException("too many redirects @ " + startUrl);
             } catch (IOException e) {
                 last = e;
-                Log.w(TAG, "candidate failed: " + candidate + " -> " + e.getMessage());
-            }
-        }
-        throw last == null ? new IOException("no available download url") : last;
-    }
-
-    /**
-     * 取文件总长度。注意：openWithMirrors 里已经 connect 过，
-     * 调用方绝不能再 setRequestProperty / setRequestMethod，
-     * 否则会抛 "Cannot set request property after connection is made"。
-     */
-    private static long contentLength(String apkUrl) throws IOException {
-        for (String candidate : downloadCandidates(apkUrl)) {
-            HttpURLConnection conn = null;
-            try {
-                conn = (HttpURLConnection) new URL(candidate).openConnection();
-                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-                conn.setReadTimeout(READ_TIMEOUT_MS);
-                conn.setInstanceFollowRedirects(true);
-                conn.setRequestMethod("HEAD");
-                conn.setRequestProperty("User-Agent", "LanClipboard-Updater");
-                conn.setRequestProperty("Accept", "*/*");
-                int code = conn.getResponseCode();
-                long len = conn.getContentLengthLong();
-                if (code == 200 && len > 0) {
-                    return len;
-                }
-            } catch (Throwable t) {
-                Log.w(TAG, "HEAD failed: " + candidate + " -> " + t.getMessage());
-            } finally {
-                if (conn != null) {
-                    conn.disconnect();
-                }
-            }
-        }
-        // HEAD 都不行，退回 Range 探测：请求 bytes=0-0，从 Content-Range 里取总长
-        for (String candidate : downloadCandidates(apkUrl)) {
-            HttpURLConnection conn = null;
-            try {
-                conn = (HttpURLConnection) new URL(candidate).openConnection();
-                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-                conn.setReadTimeout(READ_TIMEOUT_MS);
-                conn.setRequestMethod("GET");
-                conn.setRequestProperty("User-Agent", "LanClipboard-Updater");
-                conn.setRequestProperty("Range", "bytes=0-0");
-                conn.setInstanceFollowRedirects(true);
-                int code = conn.getResponseCode();
-                if (code == 206 || code == 200) {
-                    String cr = conn.getHeaderField("Content-Range");
-                    if (cr != null) {
-                        int slash = cr.lastIndexOf('/');
-                        if (slash > 0) {
-                            long total = Long.parseLong(cr.substring(slash + 1).trim());
-                            if (total > 0) {
-                                return total;
-                            }
-                        }
+                Log.w(TAG, "open failed (" + (attempt + 1) + "/" + OPEN_RETRIES + "): " + e.getMessage());
+                if (attempt + 1 < OPEN_RETRIES) {
+                    try {
+                        Thread.sleep(1500L * (attempt + 1));
+                    } catch (InterruptedException ignored) {
                     }
                 }
-            } catch (Throwable t) {
-                Log.w(TAG, "range probe failed: " + candidate + " -> " + t.getMessage());
-            } finally {
-                if (conn != null) {
-                    conn.disconnect();
-                }
             }
         }
-        return -1;
+        throw last == null ? new IOException("无法连接：" + startUrl) : last;
     }
+
+    /** 用 1 字节 GET 拿真实总长；release CDN 不支持 HEAD，HEAD 会返回 0。 */
+    private static long fetchLength(String url) throws IOException {
+        HttpURLConnection conn = openFollowing(url, "GET", "bytes=0-0");
+        try {
+            String cr = conn.getHeaderField("Content-Range");
+            if (cr != null) {
+                int slash = cr.lastIndexOf('/');
+                if (slash > 0) {
+                    String tail = cr.substring(slash + 1).trim();
+                    if (!"*".equals(tail)) {
+                        return Long.parseLong(tail);
+                    }
+                }
+            }
+            long total = conn.getContentLengthLong();
+            return total > 0 ? total : -1;
+        } finally {
+            conn.disconnect();
+        }
+    }
+
 
     private static File simpleDownload(Context ctx, String apkUrl, String fileName, ProgressListener listener) throws Exception {
         File dir = ctx.getExternalFilesDir("downloads");
@@ -467,7 +452,7 @@ public final class UpdateClient {
             dir = ctx.getFilesDir();
         }
         File out = new File(dir, fileName);
-        HttpURLConnection conn = openWithMirrors(apkUrl, null, "GET");
+        HttpURLConnection conn = openFollowing(apkUrl, "GET", null);
         int code = conn.getResponseCode();
         if (code != 200 && code != 206) {
             conn.disconnect();
