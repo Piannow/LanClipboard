@@ -251,14 +251,17 @@ public final class UpdateClient {
         for (int i = 0; i < THREADS; i++) {
             segDone[i] = segPos[i];
         }
-        long maxPos = 0;
+        // Resume point = the FIRST byte not yet written, i.e. the common prefix
+        // of all segments. Using max() here was a real bug: on a fresh download
+        // segPos == starts == [0, 13M, 26M, 39M], max() gave 39M, so the first
+        // 37 chunks were skipped and the file came out full of zero holes.
+        long prefix = total;
         for (int i = 0; i < THREADS; i++) {
-            if (segPos[i] > maxPos) {
-                maxPos = segPos[i];
+            if (segPos[i] < prefix) {
+                prefix = segPos[i];
             }
         }
-        final long resumeChunk = Math.min(maxPos / CHUNK_SIZE,
-                (total + CHUNK_SIZE - 1) / CHUNK_SIZE);
+        final long resumeChunk = Math.max(0, prefix / CHUNK_SIZE);
 
         final RandomAccessFile raf = new RandomAccessFile(part, "rw");
         final CountDownLatch latch = new CountDownLatch(THREADS);
