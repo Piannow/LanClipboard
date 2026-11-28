@@ -71,6 +71,14 @@ public class DownloadService extends Service {
         startForeground(NOTIFICATION_ID, buildNotification("准备下载 " + version, 0, true));
 
         new Thread(() -> {
+            // 把下载器每一步（探源/分块/失败原因）转发到界面日志
+            UpdateClient.setCtxLog(line -> {
+                Intent i = new Intent(ACTION_DOWNLOAD).setPackage(getPackageName());
+                i.putExtra("version", version);
+                i.putExtra("pct", -2);
+                i.putExtra("log", line);
+                sendBroadcast(i);
+            });
             try {
                 File apk = UpdateClient.download(this, url, name, (done, total) -> {
                     int pct = total <= 0 ? -1 : (int) (done * 100 / total);
@@ -89,6 +97,8 @@ public class DownloadService extends Service {
                 broadcast(version, -1, "失败：" + msg);
                 Log.w(TAG, "download failed", t);
                 stopSelf();
+            } finally {
+                UpdateClient.setCtxLog(null);
             }
         }, "lanclip-download").start();
 

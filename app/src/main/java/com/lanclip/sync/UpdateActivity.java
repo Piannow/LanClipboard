@@ -647,6 +647,11 @@ public class UpdateActivity extends Activity {
             String version = intent.getStringExtra("version");
             int pct = intent.getIntExtra("pct", -1);
             String done = intent.getStringExtra("done");
+            String stepLog = intent.getStringExtra("log");
+            if (stepLog != null && !stepLog.isEmpty()) {
+                appendLog(stepLog);
+                return;
+            }
             if (done != null) {
                 if (done.startsWith("失败")) {
                     tvVerStatus.setText(version + " " + done);

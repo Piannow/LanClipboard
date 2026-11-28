@@ -26,6 +26,40 @@ import java.util.List;
 public final class UpdateClient {
 
     private static final String TAG = "LanClipUpdate";
+
+    /** Set by DownloadService so every step is visible in the in-app log. */
+    private static volatile CtxLog ctxLog;
+
+    public interface CtxLog {
+        void log(String line);
+    }
+
+    public static void setCtxLog(CtxLog l) {
+        ctxLog = l;
+    }
+
+    /** Log to logcat AND to the in-app log panel. */
+    private static void logi(String msg) {
+        Log.i(TAG, msg);
+        CtxLog l = ctxLog;
+        if (l != null) {
+            try {
+                l.log(msg);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void logw(String msg) {
+        Log.w(TAG, msg);
+        CtxLog l = ctxLog;
+        if (l != null) {
+            try {
+                l.log(msg);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
     private static final int THREADS = 1;
 
     /** GitHub 在国内握手常很慢，给足时间，避免 8s 就失败。 */
@@ -540,23 +574,49 @@ public final class UpdateClient {
      * Returns null when no candidate works.
      */
     private static String resolveSource(String apkUrl) {
+        int no = 0;
         for (String candidate : downloadCandidates(apkUrl)) {
+            no++;
             HttpURLConnection conn = null;
             try {
                 conn = openFollowing(candidate, "GET", "bytes=0-0");
                 int code = conn.getResponseCode();
+                logi("[probe] source#" + no + " " + shortHost(candidate) + " http=" + code);
                 if (code == 206 || code == 200) {
+                    logi("[probe] using source#" + no + " " + shortHost(candidate));
                     return candidate;
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable e) {
+                logi("[probe] source#" + no + " " + shortHost(candidate) + " failed: " + shortErr(e));
             } finally {
                 if (conn != null) {
                     conn.disconnect();
                 }
             }
         }
+        logi("[probe] no usable source for " + shortHost(apkUrl));
         return null;
     }
+
+    private static String shortHost(String url) {
+        try {
+            return new java.net.URL(url).getHost();
+        } catch (Throwable ignored) {
+            return url;
+        }
+    }
+
+    private static String shortErr(Throwable e) {
+        if (e == null) {
+            return "unknown";
+        }
+        String m = e.getMessage();
+        if (m == null || m.isEmpty()) {
+            return e.getClass().getSimpleName();
+        }
+        return m.length() > 120 ? m.substring(0, 120) : m;
+    }
+
     private static long fetchLength(String url) throws IOException {
         HttpURLConnection conn = openFollowing(url, "GET", "bytes=0-0");
         try {
