@@ -60,7 +60,7 @@ public final class UpdateClient {
             }
         }
     }
-    private static final int THREADS = 1;
+    private static final int THREADS = 4;
 
     /** GitHub 在国内握手常很慢，给足时间，避免 8s 就失败。 */
     private static final int CONNECT_TIMEOUT_MS = 20000;
@@ -68,7 +68,7 @@ public final class UpdateClient {
     /** 建立连接失败（握手超时/被掐断）时的重试次数。 */
     private static final int OPEN_RETRIES = 3;
     /** 单段读取中途失败（如 read timeout）时的重试次数，从已写入位置续传。 */
-    private static final int SEG_RETRIES = 5;
+    private static final int SEG_RETRIES = 12;
 
     /**
      * 动态分段的块大小：线程不再各自承包一整段，而是从共享游标领取一块就下。
@@ -288,12 +288,17 @@ public final class UpdateClient {
                             }
                             from = cur;
                             to = Math.min(total - 1, cur + CHUNK_SIZE - 1);
-                            cursor.set(to + 1);
+                            // NOTE: do NOT advance cursor here.
+                            // Advancing on claim leaves a permanent hole if the chunk
+                            // finally fails, which is exactly the 'zero hole' error.
                         }
                         try {
                             fetchRange(dlUrl, raf, from, to, lock, done);
-                            // 记录断点：把已完成的块并进对应段的已写位置
+                            // 只有真正写完才推进游标，失败的区间不会被跳过
                             synchronized (lock) {
+                                if (from == cursor.get()) {
+                                    cursor.set(to + 1);
+                                }
                                 int si = (int) Math.min(THREADS - 1, from / seg);
                                 segDone[si] = Math.max(segDone[si], to + 1);
                                 segPos[si] = segDone[si];
@@ -305,13 +310,8 @@ public final class UpdateClient {
                             if (++fails > SEG_RETRIES) {
                                 throw e;
                             }
-                            synchronized (lock) {
-                                if (cursor.get() > from) {
-                                    cursor.set(from);
-                                }
-                            }
-                            Log.w(TAG, "chunk " + from + "-" + to + " retry " + fails + "/"
-                                    + SEG_RETRIES + " : " + e.getMessage());
+                            logi("[chunk] " + from + "-" + to + " retry " + fails + "/"
+                                    + SEG_RETRIES + " : " + shortErr(e));
                             try {
                                 Thread.sleep(800L * fails);
                             } catch (InterruptedException ignored) {
@@ -446,9 +446,15 @@ public final class UpdateClient {
     /** 下载 [from, to] 闭区间并写入文件；必须拿到完整字节，否则抛错交给上层重试。 */
     private static void fetchRange(String url, RandomAccessFile raf, long from, long to,
                                     Object lock, AtomicLong done) throws IOException {
+        long t0 = System.currentTimeMillis();
+        logi("[chunk] request " + from + "-" + to + " (" + ((to - from + 1) / 1024) + "KB)");
         HttpURLConnection conn = openFollowing(url, "GET", "bytes=" + from + "-" + to);
+        long t1 = System.currentTimeMillis();
+        logi("[chunk] connected " + from + "-" + to + " in " + (t1 - t0) + "ms");
         try {
             int code = conn.getResponseCode();
+            long t2 = System.currentTimeMillis();
+            logi("[chunk] http=" + code + " " + from + "-" + to + " in " + (t2 - t1) + "ms");
             if (code == 200) {
                 // 服务端无视 Range 回了整包：只有请求 0 起点时才可接受，否则会错位
                 long len = conn.getContentLengthLong();
