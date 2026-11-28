@@ -163,13 +163,24 @@ public final class UpdateClient {
             return simpleDownload(ctx, apkUrl, fileName, listener);
         }
 
-        if (part.exists() && part.length() == total) {
-            // 已完整，改名返回
+        File segFile = new File(dir, fileName + ".seg");
+        // 完整判定必须同时满足：长度正确、无残留断点、目标不在。
+        // 只靠长度会把内容损坏的旧 .part 当成成品，这是签名校验失败的根因。
+        if (part.exists() && part.length() == total && !segFile.exists() && !out.exists()) {
             rename(part, out);
             if (listener != null) {
                 listener.onProgress(total, total);
             }
             return out;
+        }
+        // 不完整的残留一律清掉，从头下
+        if (part.exists() && part.length() != total) {
+            //noinspection ResultOfMethodCallIgnored
+            part.delete();
+        }
+        if (segFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            segFile.delete();
         }
 
         // 确定每段范围
@@ -181,7 +192,6 @@ public final class UpdateClient {
             ends[i] = (i == THREADS - 1) ? total - 1 : (i + 1) * seg - 1;
         }
         // 断点续传：用 sidecar 文件记录每段已写位置（第一行起始位置，之后每行 "segmentIndex,pos"）
-        File segFile = new File(dir, fileName + ".seg");
         long[] segPos = readSegments(segFile, THREADS, starts);
         final AtomicLong done = new AtomicLong(0);
         for (int i = 0; i < THREADS; i++) {
@@ -257,14 +267,21 @@ public final class UpdateClient {
         raf.close();
         writeSegments(segFile, segPos);
 
-        if (part.length() < total) {
-            // 段下载失败导致不完整：清理残留，下次从头下载，避免续传位置错乱
-            try { raf.close(); } catch (Throwable ignored) {}
+        long got = part.length();
+        // 严格相等：短了是截断，长了是段错位/重写，两者内容都不可信
+        if (got != total && total > 0) {
             //noinspection ResultOfMethodCallIgnored
             part.delete();
             //noinspection ResultOfMethodCallIgnored
             segFile.delete();
-            throw new IOException("下载不完整：" + part.length() + "/" + total + "，已清理残留，请重试");
+            throw new IOException("下载不完整：" + got + "/" + total + "，已清理残留，请重试");
+        }
+        if (got <= 0) {
+            //noinspection ResultOfMethodCallIgnored
+            part.delete();
+            //noinspection ResultOfMethodCallIgnored
+            segFile.delete();
+            throw new IOException("下载失败：文件为空");
         }
         // 完成后清理断点信息
         if (segFile.exists()) {
@@ -359,6 +376,7 @@ public final class UpdateClient {
                 conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
                 conn.setReadTimeout(READ_TIMEOUT_MS);
                 conn.setRequestMethod(method == null ? "GET" : method);
+                conn.setInstanceFollowRedirects(true);
                 conn.setRequestProperty("User-Agent", "LanClipboard-Updater");
                 conn.setRequestProperty("Accept", "*/*");
                 if (rangeHeader != null) {
@@ -391,6 +409,7 @@ public final class UpdateClient {
                 conn = (HttpURLConnection) new URL(candidate).openConnection();
                 conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
                 conn.setReadTimeout(READ_TIMEOUT_MS);
+                conn.setInstanceFollowRedirects(true);
                 conn.setRequestMethod("HEAD");
                 conn.setRequestProperty("User-Agent", "LanClipboard-Updater");
                 conn.setRequestProperty("Accept", "*/*");
@@ -417,6 +436,7 @@ public final class UpdateClient {
                 conn.setRequestMethod("GET");
                 conn.setRequestProperty("User-Agent", "LanClipboard-Updater");
                 conn.setRequestProperty("Range", "bytes=0-0");
+                conn.setInstanceFollowRedirects(true);
                 int code = conn.getResponseCode();
                 if (code == 206 || code == 200) {
                     String cr = conn.getHeaderField("Content-Range");
@@ -449,7 +469,7 @@ public final class UpdateClient {
         File out = new File(dir, fileName);
         HttpURLConnection conn = openWithMirrors(apkUrl, null, "GET");
         int code = conn.getResponseCode();
-        if (code != 200) {
+        if (code != 200 && code != 206) {
             conn.disconnect();
             throw new IOException("下载失败 HTTP " + code);
         }
@@ -470,6 +490,17 @@ public final class UpdateClient {
         fos.close();
         in.close();
         conn.disconnect();
+        // 完整性校验：长度不符说明下载被截断或内容错误，必须失败而非返回损坏文件
+        if (total > 0 && done != total) {
+            //noinspection ResultOfMethodCallIgnored
+            out.delete();
+            throw new IOException("下载不完整：只拿到 " + done + "/" + total + " 字节，已删除损坏文件");
+        }
+        if (done <= 0) {
+            //noinspection ResultOfMethodCallIgnored
+            out.delete();
+            throw new IOException("下载失败：文件为空");
+        }
         return out;
     }
 
