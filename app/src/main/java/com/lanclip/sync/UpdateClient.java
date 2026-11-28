@@ -250,7 +250,7 @@ public final class UpdateClient {
                             cursor.set(to + 1);
                         }
                         try {
-                            fetchRange(apkUrl, raf, from, to, lock);
+                            fetchRange(apkUrl, raf, from, to, lock, done);
                             // 记录断点：把已完成的块并进对应段的已写位置
                             synchronized (lock) {
                                 int si = (int) Math.min(THREADS - 1, from / seg);
@@ -404,7 +404,7 @@ public final class UpdateClient {
 
     /** 下载 [from, to] 闭区间并写入文件；必须拿到完整字节，否则抛错交给上层重试。 */
     private static void fetchRange(String url, RandomAccessFile raf, long from, long to,
-                                    Object lock) throws IOException {
+                                    Object lock, AtomicLong done) throws IOException {
         HttpURLConnection conn = openFollowing(url, "GET", "bytes=" + from + "-" + to);
         try {
             int code = conn.getResponseCode();
@@ -427,6 +427,7 @@ public final class UpdateClient {
                     raf.seek(pos);
                     raf.write(buf, 0, want);
                 }
+                done.addAndGet(want);
                 pos += want;
             }
             if (pos != to + 1) {
