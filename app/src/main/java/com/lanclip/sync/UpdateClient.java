@@ -36,6 +36,12 @@ public final class UpdateClient {
     /** 单段读取中途失败（如 read timeout）时的重试次数，从已写入位置续传。 */
     private static final int SEG_RETRIES = 5;
 
+    /**
+     * 动态分段的块大小：线程不再各自承包一整段，而是从共享游标领取一块就下。
+     * 某块失败只重试这块，慢的连接不会拖住整次下载。
+     */
+    private static final long CHUNK_SIZE = 1024L * 1024L;
+
     /** 远程仓库的最新 Release 信息 */
     public static final class ReleaseInfo {
         public final String tag;
@@ -185,7 +191,8 @@ public final class UpdateClient {
             segFile.delete();
         }
 
-        // 确定每段范围
+        // 动态分段：段区间只用于断点记录，实际下载由所有线程共享一个游标领取。
+        // 哪个线程空闲就领下一块，某块失败只重试这块，慢连接不会拖住整次下载。
         long seg = total / THREADS;
         long[] starts = new long[THREADS];
         long[] ends = new long[THREADS];
@@ -193,11 +200,25 @@ public final class UpdateClient {
             starts[i] = i * seg;
             ends[i] = (i == THREADS - 1) ? total - 1 : (i + 1) * seg - 1;
         }
-        // 断点续传：用 sidecar 文件记录每段已写位置（第一行起始位置，之后每行 "segmentIndex,pos"）
         long[] segPos = readSegments(segFile, THREADS, starts);
         final AtomicLong done = new AtomicLong(0);
         for (int i = 0; i < THREADS; i++) {
             done.addAndGet(segPos[i] - starts[i]);
+        }
+        // 共享游标：下一个待下载的字节位置（从断点处继续）
+        final java.util.concurrent.atomic.AtomicLong cursor =
+                new java.util.concurrent.atomic.AtomicLong();
+        long resumeAt = 0;
+        for (int i = 0; i < THREADS; i++) {
+            if (segPos[i] > resumeAt) {
+                resumeAt = segPos[i];
+            }
+        }
+        cursor.set(Math.min(resumeAt, total));
+        // 各段已确认到达的位置，用于断点记录
+        final long[] segDone = new long[THREADS];
+        for (int i = 0; i < THREADS; i++) {
+            segDone[i] = segPos[i];
         }
         final RandomAccessFile raf = new RandomAccessFile(part, "rw");
         final CountDownLatch latch = new CountDownLatch(THREADS);
@@ -209,49 +230,52 @@ public final class UpdateClient {
 
         for (int t = 0; t < THREADS; t++) {
             final int idx = t;
-            final long start = starts[idx];
-            final long end = ends[idx];
             pool.execute(() -> {
-                long pos = segPos[idx];
-                // 每段最多连续失败 SEG_RETRIES 次；每次失败从已写入位置继续，不重头来
                 int fails = 0;
                 try {
-                    while (pos <= end) {
+                    while (true) {
+                        if (failure.get() != null) {
+                            return;
+                        }
+                        // 认领一块：原子地从共享游标切出 [from, to)
+                        final long from;
+                        final long to;
+                        synchronized (lock) {
+                            long cur = cursor.get();
+                            if (cur > total - 1) {
+                                return;
+                            }
+                            from = cur;
+                            to = Math.min(total - 1, cur + CHUNK_SIZE - 1);
+                            cursor.set(to + 1);
+                        }
                         try {
-                            HttpURLConnection conn = openFollowing(apkUrl, "GET", "bytes=" + pos + "-" + end);
-                            int code = conn.getResponseCode();
-                            if (code != 206 && code != 200) {
-                                conn.disconnect();
-                                throw new IOException("HTTP " + code);
+                            fetchRange(apkUrl, raf, from, to, lock);
+                            // 记录断点：把已完成的块并进对应段的已写位置
+                            synchronized (lock) {
+                                int si = (int) Math.min(THREADS - 1, from / seg);
+                                segDone[si] = Math.max(segDone[si], to + 1);
+                                segPos[si] = segDone[si];
+                                segFile.setLastModified(System.currentTimeMillis());
                             }
-                            InputStream in = conn.getInputStream();
-                            byte[] buf = new byte[16384];
-                            int n;
-                            while (pos <= end && (n = in.read(buf)) != -1) {
-                                int want = (int) Math.min(n, end - pos + 1);
-                                synchronized (lock) {
-                                    raf.seek(pos);
-                                    raf.write(buf, 0, want);
-                                    segPos[idx] = pos + want;
-                                    segFile.setLastModified(System.currentTimeMillis());
-                                }
-                                pos += want;
-                                done.addAndGet(want);
-                            }
-                            in.close();
-                            conn.disconnect();
+                            fails = 0;
                         } catch (Throwable e) {
-                            // 单次失败：退避后从 pos 续传，连续失败超限才真正放弃
+                            // 单块失败：退避后把游标退回这块起点重试，连续失败超限才放弃
                             if (++fails > SEG_RETRIES) {
                                 throw e;
                             }
-                            Log.w(TAG, "segment " + idx + " retry " + fails + "/" + SEG_RETRIES
-                                    + " at " + pos + " : " + e.getMessage());
+                            synchronized (lock) {
+                                if (cursor.get() > from) {
+                                    cursor.set(from);
+                                }
+                            }
+                            Log.w(TAG, "chunk " + from + "-" + to + " retry " + fails + "/"
+                                    + SEG_RETRIES + " : " + e.getMessage());
                             try {
                                 Thread.sleep(800L * fails);
                             } catch (InterruptedException ignored) {
                                 Thread.currentThread().interrupt();
-                                throw e;
+                                return;
                             }
                         }
                     }
@@ -375,6 +399,41 @@ public final class UpdateClient {
             fos.close();
         } catch (Throwable t) {
             Log.w(TAG, "write segments failed", t);
+        }
+    }
+
+    /** 下载 [from, to] 闭区间并写入文件；必须拿到完整字节，否则抛错交给上层重试。 */
+    private static void fetchRange(String url, RandomAccessFile raf, long from, long to,
+                                    Object lock) throws IOException {
+        HttpURLConnection conn = openFollowing(url, "GET", "bytes=" + from + "-" + to);
+        try {
+            int code = conn.getResponseCode();
+            if (code == 200) {
+                // 服务端无视 Range 回了整包：只有请求 0 起点时才可接受，否则会错位
+                long len = conn.getContentLengthLong();
+                if (from != 0 || to != len - 1) {
+                    throw new IOException("range ignored (200) at " + from + "-" + to);
+                }
+            } else if (code != 206) {
+                throw new IOException("HTTP " + code);
+            }
+            InputStream in = conn.getInputStream();
+            byte[] buf = new byte[16384];
+            long pos = from;
+            int n;
+            while (pos <= to && (n = in.read(buf)) != -1) {
+                int want = (int) Math.min(n, to - pos + 1);
+                synchronized (lock) {
+                    raf.seek(pos);
+                    raf.write(buf, 0, want);
+                }
+                pos += want;
+            }
+            if (pos != to + 1) {
+                throw new IOException("short read " + (pos - from) + "/" + (to - from + 1));
+            }
+        } finally {
+            conn.disconnect();
         }
     }
 
