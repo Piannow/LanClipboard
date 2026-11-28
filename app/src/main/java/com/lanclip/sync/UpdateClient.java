@@ -246,83 +246,90 @@ public final class UpdateClient {
         for (int i = 0; i < THREADS; i++) {
             done.addAndGet(segPos[i] - starts[i]);
         }
-        // 共享游标：下一个待下载的字节位置（从断点处继续）
-        final java.util.concurrent.atomic.AtomicLong cursor =
-                new java.util.concurrent.atomic.AtomicLong();
-        long resumeAt = 0;
-        for (int i = 0; i < THREADS; i++) {
-            if (segPos[i] > resumeAt) {
-                resumeAt = segPos[i];
-            }
-        }
-        cursor.set(Math.min(resumeAt, total));
         // 各段已确认到达的位置，用于断点记录
         final long[] segDone = new long[THREADS];
         for (int i = 0; i < THREADS; i++) {
             segDone[i] = segPos[i];
         }
+        long maxPos = 0;
+        for (int i = 0; i < THREADS; i++) {
+            if (segPos[i] > maxPos) {
+                maxPos = segPos[i];
+            }
+        }
+        final long resumeChunk = Math.min(maxPos / CHUNK_SIZE,
+                (total + CHUNK_SIZE - 1) / CHUNK_SIZE);
+
         final RandomAccessFile raf = new RandomAccessFile(part, "rw");
         final CountDownLatch latch = new CountDownLatch(THREADS);
-        // 下载失败必须冒泡给调用方，不能被静默吞掉（否则留下全是 0 的稀疏空洞）
         final java.util.concurrent.atomic.AtomicReference<Throwable> failure =
                 new java.util.concurrent.atomic.AtomicReference<Throwable>();
         final Object lock = new Object();
+
+        // 按块索引调度：每块有固定编号，一块只会被一个线程领取，
+        // 不会出现多线程重复下载同一区间；某块失败由它的线程一直重试，
+        // 绝不会被跳过（跳过就会留下全零空洞）。
+        final long chunkCount = (total + CHUNK_SIZE - 1) / CHUNK_SIZE;
+        final java.util.concurrent.atomic.AtomicLong nextChunk =
+                new java.util.concurrent.atomic.AtomicLong(resumeChunk);
+        logi("[dl] start total=" + total + " chunks=" + chunkCount
+                + " from=" + resumeChunk + " threads=" + THREADS);
+
         ExecutorService pool = Executors.newFixedThreadPool(THREADS);
 
         for (int t = 0; t < THREADS; t++) {
             final int idx = t;
             pool.execute(() -> {
-                int fails = 0;
                 try {
                     while (true) {
                         if (failure.get() != null) {
                             return;
                         }
-                        // 认领一块：原子地从共享游标切出 [from, to)
-                        final long from;
-                        final long to;
-                        synchronized (lock) {
-                            long cur = cursor.get();
-                            if (cur > total - 1) {
-                                return;
-                            }
-                            from = cur;
-                            to = Math.min(total - 1, cur + CHUNK_SIZE - 1);
-                            // NOTE: do NOT advance cursor here.
-                            // Advancing on claim leaves a permanent hole if the chunk
-                            // finally fails, which is exactly the 'zero hole' error.
+                        long ci = nextChunk.getAndIncrement();
+                        if (ci >= chunkCount) {
+                            return;
                         }
-                        try {
-                            fetchRange(dlUrl, raf, from, to, lock, done);
-                            // 只有真正写完才推进游标，失败的区间不会被跳过
-                            synchronized (lock) {
-                                if (from == cursor.get()) {
-                                    cursor.set(to + 1);
-                                }
-                                int si = (int) Math.min(THREADS - 1, from / seg);
-                                segDone[si] = Math.max(segDone[si], to + 1);
-                                segPos[si] = segDone[si];
-                                segFile.setLastModified(System.currentTimeMillis());
-                            }
-                            fails = 0;
-                        } catch (Throwable e) {
-                            // 单块失败：退避后把游标退回这块起点重试，连续失败超限才放弃
-                            if (++fails > SEG_RETRIES) {
-                                throw e;
-                            }
-                            logi("[chunk] " + from + "-" + to + " retry " + fails + "/"
-                                    + SEG_RETRIES + " : " + shortErr(e));
-                            try {
-                                Thread.sleep(800L * fails);
-                            } catch (InterruptedException ignored) {
-                                Thread.currentThread().interrupt();
+                        long from = ci * CHUNK_SIZE;
+                        long to = Math.min(total - 1, from + CHUNK_SIZE - 1);
+                        if (from > to) {
+                            return;
+                        }
+                        int fails = 0;
+                        while (true) {
+                            if (failure.get() != null) {
                                 return;
+                            }
+                            try {
+                                fetchRange(dlUrl, raf, from, to, lock, done);
+                                synchronized (lock) {
+                                    int si = (int) Math.min(THREADS - 1, from / seg);
+                                    segDone[si] = Math.max(segDone[si], to + 1);
+                                    segPos[si] = segDone[si];
+                                    segFile.setLastModified(System.currentTimeMillis());
+                                }
+                                break;
+                            } catch (Throwable e) {
+                                fails++;
+                                if (fails > SEG_RETRIES) {
+                                    logi("[dl] chunk " + from + "-" + to
+                                            + " give up after " + fails + ": " + shortErr(e));
+                                    failure.compareAndSet(null, e);
+                                    return;
+                                }
+                                logi("[dl] chunk " + from + "-" + to + " retry "
+                                        + fails + "/" + SEG_RETRIES + " : " + shortErr(e));
+                                try {
+                                    Thread.sleep(600L * Math.min(fails, 6));
+                                } catch (InterruptedException ignored) {
+                                    Thread.currentThread().interrupt();
+                                    return;
+                                }
                             }
                         }
                     }
                 } catch (Throwable e) {
                     failure.compareAndSet(null, e);
-                    Log.w(TAG, "thread " + idx + " failed", e);
+                    logw("[dl] worker " + idx + " crashed: " + shortErr(e));
                 } finally {
                     latch.countDown();
                 }
