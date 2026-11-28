@@ -29,10 +29,12 @@ public final class UpdateClient {
     private static final int THREADS = 4;
 
     /** GitHub 在国内握手常很慢，给足时间，避免 8s 就失败。 */
-    private static final int CONNECT_TIMEOUT_MS = 30000;
-    private static final int READ_TIMEOUT_MS = 60000;
+    private static final int CONNECT_TIMEOUT_MS = 20000;
+    private static final int READ_TIMEOUT_MS = 20000;
     /** 建立连接失败（握手超时/被掐断）时的重试次数。 */
     private static final int OPEN_RETRIES = 3;
+    /** 单段读取中途失败（如 read timeout）时的重试次数，从已写入位置续传。 */
+    private static final int SEG_RETRIES = 5;
 
     /** 远程仓库的最新 Release 信息 */
     public static final class ReleaseInfo {
@@ -211,29 +213,47 @@ public final class UpdateClient {
             final long end = ends[idx];
             pool.execute(() -> {
                 long pos = segPos[idx];
+                // 每段最多连续失败 SEG_RETRIES 次；每次失败从已写入位置继续，不重头来
+                int fails = 0;
                 try {
                     while (pos <= end) {
-                        HttpURLConnection conn = openFollowing(apkUrl, "GET", "bytes=" + pos + "-" + end);
-                        int code = conn.getResponseCode();
-                        if (code != 206 && code != 200) {
-                            throw new IOException("下载失败 HTTP " + code);
-                        }
-                        InputStream in = conn.getInputStream();
-                        byte[] buf = new byte[16384];
-                        int n;
-                        while ((n = in.read(buf)) != -1 && pos <= end) {
-                            int want = (int) Math.min(n, end - pos + 1);
-                            synchronized (lock) {
-                                raf.seek(pos);
-                                raf.write(buf, 0, want);
-                                segPos[idx] = pos + want;
-                                segFile.setLastModified(System.currentTimeMillis());
+                        try {
+                            HttpURLConnection conn = openFollowing(apkUrl, "GET", "bytes=" + pos + "-" + end);
+                            int code = conn.getResponseCode();
+                            if (code != 206 && code != 200) {
+                                conn.disconnect();
+                                throw new IOException("HTTP " + code);
                             }
-                            pos += want;
-                            done.addAndGet(want);
+                            InputStream in = conn.getInputStream();
+                            byte[] buf = new byte[16384];
+                            int n;
+                            while (pos <= end && (n = in.read(buf)) != -1) {
+                                int want = (int) Math.min(n, end - pos + 1);
+                                synchronized (lock) {
+                                    raf.seek(pos);
+                                    raf.write(buf, 0, want);
+                                    segPos[idx] = pos + want;
+                                    segFile.setLastModified(System.currentTimeMillis());
+                                }
+                                pos += want;
+                                done.addAndGet(want);
+                            }
+                            in.close();
+                            conn.disconnect();
+                        } catch (Throwable e) {
+                            // 单次失败：退避后从 pos 续传，连续失败超限才真正放弃
+                            if (++fails > SEG_RETRIES) {
+                                throw e;
+                            }
+                            Log.w(TAG, "segment " + idx + " retry " + fails + "/" + SEG_RETRIES
+                                    + " at " + pos + " : " + e.getMessage());
+                            try {
+                                Thread.sleep(800L * fails);
+                            } catch (InterruptedException ignored) {
+                                Thread.currentThread().interrupt();
+                                throw e;
+                            }
                         }
-                        in.close();
-                        conn.disconnect();
                     }
                 } catch (Throwable e) {
                     failure.compareAndSet(null, e);
@@ -473,8 +493,7 @@ public final class UpdateClient {
             dir = ctx.getFilesDir();
         }
         File out = new File(dir, fileName);
-        HttpURLConnection conn = openFollowing(apkUrl, "GET", null);
-        int code = conn.getResponseCode();
+        HttpURLConnection conn = openFollowing(apkUrl, "GET", null);        int code = conn.getResponseCode();
         if (code != 200 && code != 206) {
             conn.disconnect();
             throw new IOException("下载失败 HTTP " + code);
