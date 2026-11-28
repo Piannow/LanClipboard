@@ -165,10 +165,17 @@ public final class UpdateClient {
         File out = new File(dir, fileName);
         File part = new File(dir, fileName + ".part");
 
-        long total = fetchLength(apkUrl);
+        // 先选出一个真正可用的下载源（国内镜像优先），
+        // 后续所有分块请求都用它，不再回头碰 github.com。
+        String source = resolveSource(apkUrl);
+        if (source == null) {
+            source = apkUrl;
+        }
+        final String dlUrl = source;
+        long total = fetchLength(dlUrl);
         if (total <= 0) {
             // 服务器不支持分段，退回单线程普通下载
-            return simpleDownload(ctx, apkUrl, fileName, listener);
+            return simpleDownload(ctx, dlUrl, fileName, listener);
         }
 
         File segFile = new File(dir, fileName + ".seg");
@@ -250,7 +257,7 @@ public final class UpdateClient {
                             cursor.set(to + 1);
                         }
                         try {
-                            fetchRange(apkUrl, raf, from, to, lock, done);
+                            fetchRange(dlUrl, raf, from, to, lock, done);
                             // 记录断点：把已完成的块并进对应段的已写位置
                             synchronized (lock) {
                                 int si = (int) Math.min(THREADS - 1, from / seg);
@@ -456,13 +463,13 @@ public final class UpdateClient {
      */
     private static List<String> downloadCandidates(String apkUrl) {
         List<String> list = new ArrayList<String>();
-        list.add(apkUrl);
         if (apkUrl.startsWith("https://github.com/")) {
             String rest = apkUrl.substring("https://github.com/".length());
             list.add("https://ghfast.top/https://github.com/" + rest);
             list.add("https://gh-proxy.com/https://github.com/" + rest);
             list.add("https://ghproxy.net/https://github.com/" + rest);
         }
+        list.add(apkUrl);
         return list;
     }
     /**
@@ -526,6 +533,30 @@ public final class UpdateClient {
     }
 
     /** 用 1 字节 GET 拿真实总长；release CDN 不支持 HEAD，HEAD 会返回 0。 */
+    /**
+     * Try every candidate (mirrors first, direct github.com last) and return the
+     * first one that answers Range properly. Reusing that URL for the whole
+     * download avoids falling back to an unreachable host on every chunk.
+     * Returns null when no candidate works.
+     */
+    private static String resolveSource(String apkUrl) {
+        for (String candidate : downloadCandidates(apkUrl)) {
+            HttpURLConnection conn = null;
+            try {
+                conn = openFollowing(candidate, "GET", "bytes=0-0");
+                int code = conn.getResponseCode();
+                if (code == 206 || code == 200) {
+                    return candidate;
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        }
+        return null;
+    }
     private static long fetchLength(String url) throws IOException {
         HttpURLConnection conn = openFollowing(url, "GET", "bytes=0-0");
         try {
@@ -553,7 +584,8 @@ public final class UpdateClient {
             dir = ctx.getFilesDir();
         }
         File out = new File(dir, fileName);
-        HttpURLConnection conn = openFollowing(apkUrl, "GET", null);        int code = conn.getResponseCode();
+        HttpURLConnection conn = openFollowing(apkUrl, "GET", null);
+        int code = conn.getResponseCode();
         if (code != 200 && code != 206) {
             conn.disconnect();
             throw new IOException("下载失败 HTTP " + code);
