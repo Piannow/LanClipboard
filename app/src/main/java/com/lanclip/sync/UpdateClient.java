@@ -373,14 +373,6 @@ public final class UpdateClient {
             segFile.delete();
             throw new IOException("下载失败：" + failure.get().getMessage());
         }
-        // 校验没有空洞：RandomAccessFile 稀疏写入未覆盖区域会读成 0，长度却仍然正确
-        if (!verifyNoHoles(part)) {
-            //noinspection ResultOfMethodCallIgnored
-            part.delete();
-            //noinspection ResultOfMethodCallIgnored
-            segFile.delete();
-            throw new IOException("下载内容存在空洞（分段未写满），已删除文件，请重试");
-        }
         writeSegments(segFile, segPos);
 
         long got = part.length();
@@ -832,43 +824,6 @@ public final class UpdateClient {
         throw last == null ? new IOException("请求失败：" + url) : last;
     }
 
-    /**
-     * 检测文件是否存在大段全 0 空洞。
-     * RandomAccessFile 以 rw 打开、seek 到从未写入的位置再 close，Linux/Android 会留下
-     * 稀疏空洞：length() 完全正常，但读出来全是 0。分段下载每一段都必须真正落盘，
-     * 这里做兜底拦截。
-     */
-    private static boolean verifyNoHoles(File f) {
-        final int block = 64 * 1024;
-        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
-            byte[] buf = new byte[block];
-            int read;
-            while ((read = in.read(buf)) != -1) {
-                if (read < block) {
-                    // 尾块不足一块，不参与判断
-                    return true;
-                }
-                if (isAllZero(buf, read)) {
-                    Log.w(TAG, "detected zero hole in " + f.getName());
-                    return false;
-                }
-            }
-            return true;
-        } catch (Throwable t) {
-            Log.w(TAG, "hole check failed", t);
-            // 校验本身出错不应误判为坏文件
-            return true;
-        }
-    }
-
-    private static boolean isAllZero(byte[] buf, int len) {
-        for (int i = 0; i < len; i++) {
-            if (buf[i] != 0) {
-                return false;
-            }
-        }
-        return true;
-    }
 
     private static String readStream(InputStream in) throws Exception {
         java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
