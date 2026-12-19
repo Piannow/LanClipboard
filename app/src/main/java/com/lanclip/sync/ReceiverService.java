@@ -251,6 +251,20 @@ public class ReceiverService extends Service {
                 handleClip(text, s.getInetAddress() == null ? "?" : s.getInetAddress().getHostAddress());
                 send(s, 200, "text/plain; charset=utf-8",
                         "OK".getBytes(StandardCharsets.UTF_8));
+            } else if ("GET".equals(method) && path.startsWith("/clipboard")) {
+                // 反向推送：读取盒子当前剪贴板返回给手机。失败时回退到最后一次接收文本/暂存文件。
+                String cur = Util.getClipText(this);
+                if (cur == null || cur.isEmpty()) {
+                    SharedPreferences sp = getSharedPreferences(Util.PREFS, MODE_PRIVATE);
+                    cur = sp.getString("last_text", "");
+                }
+                if (cur == null || cur.isEmpty()) {
+                    cur = Util.readClipFile(this);
+                }
+                if (cur == null) {
+                    cur = "";
+                }
+                send(s, 200, "text/plain; charset=utf-8", cur.getBytes(StandardCharsets.UTF_8));
             } else if (path.startsWith("/status")) {
                 SharedPreferences sp = getSharedPreferences(Util.PREFS, MODE_PRIVATE);
                 JSONObject json = new JSONObject();

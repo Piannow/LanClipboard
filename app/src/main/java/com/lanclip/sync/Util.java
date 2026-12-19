@@ -9,6 +9,7 @@ import android.util.Log;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -100,6 +101,25 @@ public final class Util {
             writer.flush();
         } catch (Throwable t) {
             Log.w(TAG, "write clip file failed", t);
+        }
+    }
+
+    public static String readClipFile(Context ctx) {
+        File file = clipFile(ctx);
+        if (!file.exists()) {
+            return "";
+        }
+        try (InputStream in = new java.io.FileInputStream(file);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            Log.w(TAG, "read clip file failed", t);
+            return "";
         }
     }
 
@@ -214,6 +234,35 @@ public final class Util {
         } catch (Throwable t) {
             Log.w(TAG, "post clip failed", t);
             return false;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    /** 反向推送：从盒子读取当前剪贴板文本。返回 null 表示请求失败（区别于空剪贴板返回 ""）。 */
+    public static String getClipboardFrom(String ip, int port) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL("http://" + ip + ":" + port + "/clipboard").openConnection();
+            conn.setConnectTimeout(1500);
+            conn.setReadTimeout(3000);
+            conn.setRequestMethod("GET");
+            if (conn.getResponseCode() != 200) {
+                return null;
+            }
+            InputStream in = conn.getInputStream();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            Log.w(TAG, "get clipboard failed", t);
+            return null;
         } finally {
             if (conn != null) {
                 conn.disconnect();

@@ -139,6 +139,17 @@
                 android:textStyle="bold" />
 
             <Button
+                android:id="@+id/btn_pull_clip"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_btn_primary"
+                android:text="拉取盒子剪贴板到手机"
+                android:textColor="@color/accent_dark"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <Button
                 android:id="@+id/btn_open_dir"
                 android:layout_width="match_parent"
                 android:layout_height="48dp"

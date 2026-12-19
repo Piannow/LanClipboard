@@ -18,6 +18,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ListView;
 import android.widget.TextView;
+import android.app.AlertDialog;
 import android.widget.Toast;
 
 import java.io.File;
@@ -97,6 +98,7 @@ public class UpdateActivity extends Activity {
         findViewById(R.id.btn_back).setOnClickListener(v -> finish());
         findViewById(R.id.btn_scan).setOnClickListener(v -> scanLan());
         btnCheckRemote.setOnClickListener(v -> checkRemoteVersion());
+        findViewById(R.id.btn_pull_clip).setOnClickListener(v -> pullBoxClipboard());
         findViewById(R.id.btn_open_dir).setOnClickListener(v -> openApkFolder());
         findViewById(R.id.btn_copy_log).setOnClickListener(v -> copyLog());
         findViewById(R.id.btn_list_versions).setOnClickListener(v -> loadVersions());
@@ -433,6 +435,43 @@ public class UpdateActivity extends Activity {
                 }
             }
         });
+    }
+
+    // ---------- 反向推送：把盒子剪贴板拉到手机 ----------
+
+    /**
+     * 身份确认依赖“手机 adb 已连接盒子”：只有 connected（adb connect 成功）时才允许拉取。
+     * 文本内容走 HTTP 9527 的 GET /clipboard 回传，adb 只用于确认对象，不承载内容。
+     */
+    private void pullBoxClipboard() {
+        if (connected == null || connectedIp == null || connectedIp.isEmpty()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("尚未确认被控端")
+                    .setMessage("请先扫描并 adb 连接盒子，确认身份后再拉取剪贴板。")
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
+            return;
+        }
+        final String ip = connectedIp;
+        final int port = Util.HTTP_PORT;
+        Toast.makeText(this, "正在拉取 " + ip + " 的剪贴板…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            final String text = Util.getClipboardFrom(ip, port);
+            runOnUiThread(() -> {
+                if (text == null) {
+                    appendLog("拉取盒子剪贴板失败：无法连接 " + ip + ":" + port + " 的接收服务");
+                    Toast.makeText(this, "拉取失败，详见日志", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (text.isEmpty()) {
+                    Toast.makeText(this, "盒子当前剪贴板为空", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                Util.setClipText(this, text);
+                appendLog("已拉取盒子剪贴板（" + text.length() + " 字）：" + text);
+                Toast.makeText(this, "已复制到手机剪贴板", Toast.LENGTH_SHORT).show();
+            });
+        }, "pull-clip").start();
     }
 
     // ---------- 打开 APK 文件夹 ----------
